@@ -715,3 +715,35 @@ async def test_zero_concurrency_waits_instead_of_spinning(job_scaler: PatchScale
     assert len(calls) == 1
     scaler.kill_worker()
     await asyncio.wait_for(task, timeout=DISPATCH_DEADLINE)
+
+
+@pytest.mark.asyncio
+async def test_set_scale_resizes_with_jobs_in_flight(job_scaler: PatchScaler):
+    """A concurrency change applies at once, even while jobs are in progress."""
+    scaler = job_scaler.scaler
+    job_scaler.progress.count = 1  # one job stays open
+    scaler.concurrency_modifier = lambda _current: 4
+
+    await asyncio.wait_for(scaler.set_scale(), timeout=0.5)
+
+    assert scaler.current_concurrency == 4
+    assert scaler.jobs_queue.maxsize == 4
+
+
+@pytest.mark.asyncio
+async def test_set_scale_keeps_queued_jobs(job_scaler: PatchScaler):
+    """Queued, not yet dispatched jobs survive a resize, even a shrink."""
+    scaler = job_scaler.scaler
+    scaler.jobs_queue = asyncio.Queue(maxsize=3)
+    for i in range(3):
+        scaler.jobs_queue.put_nowait(generate_job(f"job-{i}"))
+    scaler.concurrency_modifier = lambda _current: 1
+
+    await asyncio.wait_for(scaler.set_scale(), timeout=0.5)
+
+    assert scaler.current_concurrency == 1
+    assert [scaler.jobs_queue.get_nowait()["id"] for _ in range(3)] == [
+        "job-0",
+        "job-1",
+        "job-2",
+    ]

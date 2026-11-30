@@ -126,12 +126,21 @@ class JobScaler:
             # no need to resize
             return
 
-        while self.current_occupancy() > 0:
-            # not safe to scale when jobs are in flight
-            await asyncio.sleep(1)
-            continue
-
-        self.jobs_queue = asyncio.Queue(maxsize=self.current_concurrency)
+        # Resize without waiting for in-flight jobs to finish. Upstream waited
+        # for zero occupancy, which stops all intake while any job stays open
+        # (a long-running job, or one kept open on purpose). Jobs in progress
+        # are tracked outside the queue; only queued, not yet dispatched jobs
+        # move over. run_jobs only takes from a non-empty queue without
+        # yielding, so nothing waits on the old queue.
+        old_queue = self.jobs_queue
+        queued = []
+        while old_queue is not None and not old_queue.empty():
+            queued.append(old_queue.get_nowait())
+        # Never drop queued jobs: the queue is at least as large as its content.
+        new_queue = asyncio.Queue(maxsize=max(self.current_concurrency, len(queued)))
+        for job in queued:
+            new_queue.put_nowait(job)
+        self.jobs_queue = new_queue
         log.debug(
             f"JobScaler.set_scale | New concurrency set to: {self.current_concurrency}"
         )
