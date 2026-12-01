@@ -95,7 +95,7 @@ async def test_workers_only_take_n_jobs(job_scaler: PatchScaler):
     scaler.current_concurrency = 2
     _ = asyncio.create_task(scaler.run_jobs(None))
 
-    scaler.jobs_queue = asyncio.Queue(maxsize=3)
+    scaler.jobs_queue = rp_scale._ResizableJobQueue(maxsize=3)
     for i in range(3):
         await scaler.jobs_queue.put(generate_job(f"test-{i}"))
 
@@ -734,7 +734,7 @@ async def test_set_scale_resizes_with_jobs_in_flight(job_scaler: PatchScaler):
 async def test_set_scale_keeps_queued_jobs(job_scaler: PatchScaler):
     """Queued, not yet dispatched jobs survive a resize, even a shrink."""
     scaler = job_scaler.scaler
-    scaler.jobs_queue = asyncio.Queue(maxsize=3)
+    scaler.jobs_queue = rp_scale._ResizableJobQueue(maxsize=3)
     for i in range(3):
         scaler.jobs_queue.put_nowait(generate_job(f"job-{i}"))
     scaler.concurrency_modifier = lambda _current: 1
@@ -747,3 +747,23 @@ async def test_set_scale_keeps_queued_jobs(job_scaler: PatchScaler):
         "job-1",
         "job-2",
     ]
+
+
+@pytest.mark.asyncio
+async def test_set_scale_keeps_the_queue_for_jobs_in_flight(job_scaler: PatchScaler):
+    """A job taken before a resize can still mark itself done on the queue.
+
+    Replacing the queue made the finished job's task_done() raise ValueError,
+    which skipped handle_job's cleanup and left the job in progress forever.
+    """
+    scaler = job_scaler.scaler
+    queue = scaler.jobs_queue
+    queue.put_nowait(generate_job("job-0"))
+    queue.get_nowait()  # run_jobs dispatched it
+    scaler.concurrency_modifier = lambda _current: scaler.current_concurrency + 3
+
+    await asyncio.wait_for(scaler.set_scale(), timeout=0.5)
+
+    assert scaler.jobs_queue is queue
+    assert scaler.jobs_queue.maxsize == scaler.current_concurrency
+    scaler.jobs_queue.task_done()  # must not raise

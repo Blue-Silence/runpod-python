@@ -40,6 +40,23 @@ def _handle_uncaught_exception(exc_type, exc_value, exc_traceback):
     log.error(f"Uncaught exception | {exc}")
 
 
+class _ResizableJobQueue(asyncio.Queue):
+    """The job queue, resized in place when concurrency changes.
+
+    Replacing the queue object breaks jobs taken from the old one: their
+    task_done() lands on the new queue and raises ValueError, which skips the
+    rest of handle_job's cleanup. The job then stays in jobs_tasks and
+    JobsProgress forever, keeps reporting as in progress, and stop signals for
+    it never take effect.
+    """
+
+    def resize(self, maxsize: int) -> None:
+        self._maxsize = maxsize
+        # A larger queue has room for producers already waiting to put.
+        while self._putters and not self.full():
+            self._wakeup_next(self._putters)
+
+
 def _default_concurrency_modifier(current_concurrency: int) -> int:
     """
     Default concurrency modifier.
@@ -86,7 +103,7 @@ class JobScaler:
         self.stop_signals_fetcher = get_stop_signals
         self.stop_signals_fetcher_timeout = 90
 
-        self.jobs_queue = asyncio.Queue(maxsize=self.current_concurrency)
+        self.jobs_queue = _ResizableJobQueue(maxsize=self.current_concurrency)
 
         self.concurrency_modifier = _default_concurrency_modifier
         self.jobs_fetcher = get_job
@@ -126,21 +143,15 @@ class JobScaler:
             # no need to resize
             return
 
-        # Resize without waiting for in-flight jobs to finish. Upstream waited
-        # for zero occupancy, which stops all intake while any job stays open
-        # (a long-running job, or one kept open on purpose). Jobs in progress
-        # are tracked outside the queue; only queued, not yet dispatched jobs
-        # move over. run_jobs only takes from a non-empty queue without
-        # yielding, so nothing waits on the old queue.
-        old_queue = self.jobs_queue
-        queued = []
-        while old_queue is not None and not old_queue.empty():
-            queued.append(old_queue.get_nowait())
-        # Never drop queued jobs: the queue is at least as large as its content.
-        new_queue = asyncio.Queue(maxsize=max(self.current_concurrency, len(queued)))
-        for job in queued:
-            new_queue.put_nowait(job)
-        self.jobs_queue = new_queue
+        # Resize in place, without waiting for in-flight jobs to finish.
+        # Upstream waited for zero occupancy, which stops all intake while any
+        # job stays open (a long-running job, or one kept open on purpose).
+        # The queue object must stay the same: jobs already taken from it call
+        # task_done() on it when they finish (see _ResizableJobQueue). Never
+        # shrink below what is already queued.
+        self.jobs_queue.resize(
+            max(self.current_concurrency, self.jobs_queue.qsize())
+        )
         log.debug(
             f"JobScaler.set_scale | New concurrency set to: {self.current_concurrency}"
         )
